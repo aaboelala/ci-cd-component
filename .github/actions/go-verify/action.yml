@@ -1,0 +1,223 @@
+name: "Go Verify"
+description: "Validate, format-check, vet, test, and optionally lint and collect coverage for a Go module."
+
+inputs:
+  go-version:
+    description: "Explicit Go version to install (e.g., '1.24'). If both go-version and go-version-file are empty, defaults to <working-directory>/go.mod."
+    required: false
+    default: ""
+  go-version-file:
+    description: "Path to go.mod or .go-version file to read the Go version from."
+    required: false
+    default: ""
+  working-directory:
+    description: "Directory containing go.mod (relative to the repository root)."
+    required: false
+    default: "."
+  run-format-check:
+    description: "Verify Go formatting with gofmt -l without modifying files ('true' or 'false')."
+    required: false
+    default: "true"
+  run-vet:
+    description: "Run go vet ./... ('true' or 'false')."
+    required: false
+    default: "true"
+  run-tests:
+    description: "Run go test ./... ('true' or 'false')."
+    required: false
+    default: "true"
+  race-enabled:
+    description: "Enable the Go race detector (-race) during go test ('true' or 'false')."
+    required: false
+    default: "false"
+  test-arguments:
+    description: "Additional space-separated arguments passed to go test (e.g., '-v -short')."
+    required: false
+    default: ""
+  run-linter:
+    description: "Run golangci-lint ('true' or 'false')."
+    required: false
+    default: "false"
+  linter-version:
+    description: "golangci-lint version to use when run-linter is 'true' (e.g., 'v2.1.6' or 'latest')."
+    required: false
+    default: "latest"
+  coverage-enabled:
+    description: "Generate a Go coverage profile during go test ('true' or 'false')."
+    required: false
+    default: "true"
+  coverage-file:
+    description: "Coverage profile filename relative to working-directory."
+    required: false
+    default: "coverage.out"
+
+outputs:
+  coverage-file:
+    description: "Path to the generated coverage profile relative to the workspace root (empty if disabled)."
+    value: ${{ steps.test.outputs.coverage-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Validate inputs and Go module
+      id: validate
+      shell: bash
+      env:
+        GO_VERSION: ${{ inputs.go-version }}
+        GO_VERSION_FILE: ${{ inputs.go-version-file }}
+        WORKING_DIR: ${{ inputs.working-directory }}
+        RUN_FORMAT_CHECK: ${{ inputs.run-format-check }}
+        RUN_VET: ${{ inputs.run-vet }}
+        RUN_TESTS: ${{ inputs.run-tests }}
+        RACE_ENABLED: ${{ inputs.race-enabled }}
+        RUN_LINTER: ${{ inputs.run-linter }}
+        COVERAGE_ENABLED: ${{ inputs.coverage-enabled }}
+        COVERAGE_FILE: ${{ inputs.coverage-file }}
+      run: |
+        set -euo pipefail
+
+        if [[ ! -d "$WORKING_DIR" ]]; then
+          echo "::error::Working directory '$WORKING_DIR' does not exist."
+          exit 1
+        fi
+
+        if [[ ! -f "$WORKING_DIR/go.mod" ]]; then
+          echo "::error::No go.mod found in working directory '$WORKING_DIR'."
+          exit 1
+        fi
+
+        for bool_name in RUN_FORMAT_CHECK RUN_VET RUN_TESTS RACE_ENABLED RUN_LINTER COVERAGE_ENABLED; do
+          val="${!bool_name}"
+          if [[ "$val" != "true" && "$val" != "false" ]]; then
+            echo "::error::Input '$bool_name' must be 'true' or 'false', got '$val'."
+            exit 1
+          fi
+        done
+
+        if [[ "$RUN_TESTS" == "true" && "$COVERAGE_ENABLED" == "true" && -z "$COVERAGE_FILE" ]]; then
+          echo "::error::Input 'coverage-file' must not be empty when coverage-enabled is 'true'."
+          exit 1
+        fi
+
+        if [[ -n "$GO_VERSION" && -n "$GO_VERSION_FILE" ]]; then
+          echo "::error::Specify either 'go-version' or 'go-version-file', not both."
+          exit 1
+        fi
+
+        if [[ -n "$GO_VERSION_FILE" && ! -f "$GO_VERSION_FILE" ]]; then
+          echo "::error::Go version file '$GO_VERSION_FILE' does not exist."
+          exit 1
+        fi
+
+        resolved_version_file="$GO_VERSION_FILE"
+        if [[ -z "$GO_VERSION" && -z "$resolved_version_file" ]]; then
+          resolved_version_file="${WORKING_DIR}/go.mod"
+        fi
+
+        echo "go-version=${GO_VERSION}" >> "$GITHUB_OUTPUT"
+        echo "go-version-file=${resolved_version_file}" >> "$GITHUB_OUTPUT"
+
+        if [[ -f "$WORKING_DIR/go.sum" ]]; then
+          echo "cache-dependency-path=${WORKING_DIR}/go.sum" >> "$GITHUB_OUTPUT"
+        else
+          echo "cache-dependency-path=${WORKING_DIR}/go.mod" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: ${{ steps.validate.outputs.go-version }}
+        go-version-file: ${{ steps.validate.outputs.go-version-file }}
+        cache: true
+        cache-dependency-path: ${{ steps.validate.outputs.cache-dependency-path }}
+
+    - name: Download Go modules
+      shell: bash
+      env:
+        WORKING_DIR: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        cd "$WORKING_DIR"
+        go mod download
+
+    - name: Check Go formatting
+      if: ${{ inputs.run-format-check == 'true' }}
+      shell: bash
+      env:
+        WORKING_DIR: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        cd "$WORKING_DIR"
+        unformatted="$(gofmt -l .)"
+        if [[ -n "$unformatted" ]]; then
+          echo "::error::The following Go files are not formatted with gofmt:"
+          echo "$unformatted"
+          exit 1
+        fi
+
+    - name: Run go vet
+      if: ${{ inputs.run-vet == 'true' }}
+      shell: bash
+      env:
+        WORKING_DIR: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        cd "$WORKING_DIR"
+        go vet ./...
+
+    - name: Run go test
+      id: test
+      shell: bash
+      env:
+        WORKING_DIR: ${{ inputs.working-directory }}
+        RUN_TESTS: ${{ inputs.run-tests }}
+        RACE_ENABLED: ${{ inputs.race-enabled }}
+        TEST_ARGUMENTS: ${{ inputs.test-arguments }}
+        COVERAGE_ENABLED: ${{ inputs.coverage-enabled }}
+        COVERAGE_FILE: ${{ inputs.coverage-file }}
+      run: |
+        set -euo pipefail
+        if [[ "$RUN_TESTS" != "true" ]]; then
+          echo "coverage-file=" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        cd "$WORKING_DIR"
+
+        cmd=(go test)
+        if [[ "$RACE_ENABLED" == "true" ]]; then
+          cmd+=(-race)
+        fi
+
+        if [[ "$COVERAGE_ENABLED" == "true" ]]; then
+          mkdir -p "$(dirname "$COVERAGE_FILE")"
+          cmd+=(-covermode=atomic "-coverprofile=${COVERAGE_FILE}")
+        fi
+
+        if [[ -n "$TEST_ARGUMENTS" ]]; then
+          read -r -a extra_args <<< "$TEST_ARGUMENTS"
+          cmd+=("${extra_args[@]}")
+        fi
+
+        cmd+=(./...)
+        echo "Running: ${cmd[*]}"
+        "${cmd[@]}"
+
+        if [[ "$COVERAGE_ENABLED" == "true" ]]; then
+          go tool cover -func="$COVERAGE_FILE"
+          clean_dir="${WORKING_DIR#./}"
+          if [[ "$clean_dir" == "." || -z "$clean_dir" ]]; then
+            echo "coverage-file=${COVERAGE_FILE}" >> "$GITHUB_OUTPUT"
+          else
+            echo "coverage-file=${clean_dir%/}/${COVERAGE_FILE}" >> "$GITHUB_OUTPUT"
+          fi
+        else
+          echo "coverage-file=" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Run golangci-lint
+      if: ${{ inputs.run-linter == 'true' }}
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+      with:
+        version: ${{ inputs.linter-version }}
+        working-directory: ${{ inputs.working-directory }}

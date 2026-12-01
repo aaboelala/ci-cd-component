@@ -1,0 +1,214 @@
+name: "Docker Buildx and Push"
+description: "Build container images with Docker Buildx, GHA layer caching, configurable SBOM/provenance attestations, and optional registry publishing."
+
+inputs:
+  image-name:
+    description: "Full lowercase OCI image name (e.g., 'registry.example.com/org/my-service' or 'ghcr.io/org/my-service')."
+    required: true
+  context:
+    description: "Docker build context directory."
+    required: false
+    default: "."
+  dockerfile:
+    description: "Path to the Dockerfile."
+    required: false
+    default: "Dockerfile"
+  push:
+    description: "Push the built image to the registry ('true' or 'false')."
+    required: false
+    default: "false"
+  registry:
+    description: "Container registry host for login (e.g., 'ghcr.io', 'docker.io'). Required when registry-token is provided."
+    required: false
+    default: ""
+  registry-username:
+    description: "Registry username for login. Required when registry-token is provided."
+    required: false
+    default: ""
+  registry-token:
+    description: "Registry password or token for login (optional if already authenticated via OIDC/cloud login)."
+    required: false
+    default: ""
+  platforms:
+    description: "Target platforms for Buildx (e.g., 'linux/amd64' or 'linux/amd64,linux/arm64')."
+    required: false
+    default: "linux/amd64"
+  tags:
+    description: "Newline-separated tag rules for docker/metadata-action (required when push is 'true')."
+    required: false
+    default: ""
+  cache-enabled:
+    description: "Enable GitHub Actions BuildKit layer caching ('true' or 'false')."
+    required: false
+    default: "true"
+  cache-scope:
+    description: "Unique cache scope per image/service (defaults to sanitized image-name if omitted)."
+    required: false
+    default: ""
+  cache-write:
+    description: "Override cache export ('true' or 'false'). Defaults to exporting only on trusted non-fork builds."
+    required: false
+    default: ""
+  sbom:
+    description: "Generate an SBOM attestation ('true' or 'false')."
+    required: false
+    default: "true"
+  provenance:
+    description: "Provenance attestation setting (e.g., 'mode=max', 'mode=min', or 'false')."
+    required: false
+    default: "mode=max"
+  build-args:
+    description: "Newline-separated Docker build arguments (never pass secrets here)."
+    required: false
+    default: ""
+  build-secrets:
+    description: "Newline-separated BuildKit secret mounts (e.g., 'id=npmrc,src=.npmrc')."
+    required: false
+    default: ""
+  load:
+    description: "Load single-platform image into local Docker daemon when push is 'false' ('true' or 'false')."
+    required: false
+    default: "false"
+
+outputs:
+  image-name:
+    description: "Normalized image name."
+    value: ${{ inputs.image-name }}
+  image-tags:
+    description: "Newline-separated list of generated image tags."
+    value: ${{ steps.meta.outputs.tags }}
+  image-digest:
+    description: "Immutable OCI image digest (e.g., 'sha256:...')."
+    value: ${{ steps.build.outputs.digest }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Validate inputs and configure cache policy
+      id: prepare
+      shell: bash
+      env:
+        IMAGE_NAME: ${{ inputs.image-name }}
+        CONTEXT_DIR: ${{ inputs.context }}
+        DOCKERFILE_PATH: ${{ inputs.dockerfile }}
+        PUSH_ENABLED: ${{ inputs.push }}
+        REGISTRY: ${{ inputs.registry }}
+        REGISTRY_USERNAME: ${{ inputs.registry-username }}
+        REGISTRY_TOKEN: ${{ inputs.registry-token }}
+        CUSTOM_TAGS: ${{ inputs.tags }}
+        CACHE_ENABLED: ${{ inputs.cache-enabled }}
+        CACHE_SCOPE: ${{ inputs.cache-scope }}
+        CACHE_WRITE: ${{ inputs.cache-write }}
+        SBOM_ENABLED: ${{ inputs.sbom }}
+        LOAD_ENABLED: ${{ inputs.load }}
+        IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+      run: |
+        set -euo pipefail
+
+        if [[ -z "$IMAGE_NAME" ]]; then
+          echo "::error::Input 'image-name' is required."
+          exit 1
+        fi
+
+        if [[ "$IMAGE_NAME" != "${IMAGE_NAME,,}" ]]; then
+          echo "::error::Input 'image-name' must be completely lowercase, got '$IMAGE_NAME'."
+          exit 1
+        fi
+
+        if [[ ! "$IMAGE_NAME" =~ ^[a-z0-9.:_/-]+$ ]]; then
+          echo "::error::Input 'image-name' contains invalid characters: '$IMAGE_NAME'."
+          exit 1
+        fi
+
+        if [[ ! -d "$CONTEXT_DIR" ]]; then
+          echo "::error::Build context directory '$CONTEXT_DIR' does not exist."
+          exit 1
+        fi
+
+        if [[ ! -f "$DOCKERFILE_PATH" ]]; then
+          echo "::error::Dockerfile '$DOCKERFILE_PATH' does not exist."
+          exit 1
+        fi
+
+        for bool_name in PUSH_ENABLED CACHE_ENABLED SBOM_ENABLED LOAD_ENABLED; do
+          val="${!bool_name}"
+          if [[ "$val" != "true" && "$val" != "false" ]]; then
+            echo "::error::Input '$bool_name' must be 'true' or 'false', got '$val'."
+            exit 1
+          fi
+        done
+
+        if [[ "$PUSH_ENABLED" == "true" && "$LOAD_ENABLED" == "true" ]]; then
+          echo "::error::Inputs 'push' and 'load' cannot both be 'true'."
+          exit 1
+        fi
+
+        if [[ "$PUSH_ENABLED" == "true" && -z "$CUSTOM_TAGS" ]]; then
+          echo "::error::Input 'tags' is required when 'push' is 'true' (e.g., 'type=sha,prefix=sha-')."
+          exit 1
+        fi
+
+        if [[ -n "$REGISTRY_TOKEN" && ( -z "$REGISTRY" || -z "$REGISTRY_USERNAME" ) ]]; then
+          echo "::error::Inputs 'registry' and 'registry-username' are required when 'registry-token' is provided."
+          exit 1
+        fi
+
+        if [[ -n "$CACHE_WRITE" && "$CACHE_WRITE" != "true" && "$CACHE_WRITE" != "false" ]]; then
+          echo "::error::Input 'cache-write' must be 'true', 'false', or empty, got '$CACHE_WRITE'."
+          exit 1
+        fi
+
+        if [[ "$CACHE_ENABLED" == "true" ]]; then
+          scope="$CACHE_SCOPE"
+          if [[ -z "$scope" ]]; then
+            scope="${IMAGE_NAME//\//-}"
+            scope="${scope//[^a-z0-9._-]/-}"
+          fi
+          echo "cache-from=type=gha,scope=${scope}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$CACHE_WRITE" == "true" ]] || { [[ -z "$CACHE_WRITE" ]] && [[ "$IS_FORK_PR" != "true" ]]; }; then
+            echo "cache-to=type=gha,scope=${scope},mode=max" >> "$GITHUB_OUTPUT"
+          else
+            echo "cache-to=" >> "$GITHUB_OUTPUT"
+          fi
+        else
+          echo "cache-from=" >> "$GITHUB_OUTPUT"
+          echo "cache-to=" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+    - name: Log in to container registry
+      if: ${{ inputs.push == 'true' && inputs.registry-token != '' }}
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ${{ inputs.registry }}
+        username: ${{ inputs.registry-username }}
+        password: ${{ inputs.registry-token }}
+
+    - name: Extract Docker metadata and tags
+      id: meta
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+      with:
+        images: ${{ inputs.image-name }}
+        tags: ${{ inputs.tags }}
+        flavor: latest=false
+
+    - name: Build and push Docker image
+      id: build
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: ${{ inputs.context }}
+        file: ${{ inputs.dockerfile }}
+        platforms: ${{ inputs.platforms }}
+        push: ${{ inputs.push }}
+        load: ${{ inputs.load }}
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: ${{ steps.prepare.outputs.cache-from }}
+        cache-to: ${{ steps.prepare.outputs.cache-to }}
+        sbom: ${{ inputs.sbom }}
+        provenance: ${{ inputs.provenance }}
+        build-args: ${{ inputs.build-args }}
+        secrets: ${{ inputs.build-secrets }}

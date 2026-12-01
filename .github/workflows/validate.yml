@@ -1,0 +1,254 @@
+name: Validate CI Components
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static-validation:
+    name: Static YAML, Actionlint, and Security Policy Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run actionlint on workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          actionlint -color
+
+      - name: Validate composite action metadata and SHA pinning
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - << 'EOF'
+          import glob, re, sys, yaml
+
+          sha_re = re.compile(r'^[^@]+@[0-9a-f]{40}$')
+          errors = []
+
+          action_files = sorted(glob.glob('.github/actions/*/action.yml'))
+          if not action_files:
+              errors.append('No composite action.yml files found.')
+
+          for path in action_files:
+              with open(path, 'r', encoding='utf-8') as f:
+                  doc = yaml.safe_load(f)
+
+              for key in ('name', 'description', 'runs'):
+                  if key not in doc:
+                      errors.append(f'{path}: missing required top-level key {key!r}')
+
+              runs = doc.get('runs', {})
+              if runs.get('using') != 'composite':
+                  errors.append(f'{path}: runs.using must be "composite"')
+
+              for idx, step in enumerate(runs.get('steps', []), start=1):
+                  if 'run' in step and 'shell' not in step:
+                      errors.append(f'{path}: step #{idx} ({step.get("name", "unnamed")}) has "run" without explicit "shell"')
+                  if 'uses' in step:
+                      uses = step['uses']
+                      if not sha_re.match(uses):
+                          errors.append(f'{path}: step #{idx} uses unpinned action {uses!r} (must be 40-char SHA)')
+
+          if errors:
+              for err in errors:
+                  print(f'::error::{err}')
+              sys.exit(1)
+
+          print(f'Validated {len(action_files)} composite actions successfully.')
+          EOF
+
+  smoke-test-go:
+    name: Smoke Test go-verify
+    needs: static-validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create minimal Go fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .smoke/go-service
+          cat << 'EOF' > .smoke/go-service/go.mod
+          module example.com/smoke
+
+          go 1.24
+          EOF
+          cat << 'EOF' > .smoke/go-service/main.go
+          package main
+
+          func Add(a, b int) int {
+          	return a + b
+          }
+          EOF
+          cat << 'EOF' > .smoke/go-service/main_test.go
+          package main
+
+          import "testing"
+
+          func TestAdd(t *testing.T) {
+          	if got := Add(2, 3); got != 5 {
+          		t.Fatalf("expected 5, got %d", got)
+          	}
+          }
+          EOF
+
+      - name: Run go-verify component
+        id: go-verify
+        uses: ./.github/actions/go-verify
+        with:
+          working-directory: .smoke/go-service
+          race-enabled: "true"
+          coverage-enabled: "true"
+
+      - name: Verify go-verify output
+        shell: bash
+        env:
+          COVERAGE_FILE: ${{ steps.go-verify.outputs.coverage-file }}
+        run: |
+          set -euo pipefail
+          test -f "$COVERAGE_FILE"
+
+  smoke-test-python:
+    name: Smoke Test python-verify
+    needs: static-validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create minimal Python fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .smoke/py-service
+          cat << 'EOF' > .smoke/py-service/requirements.txt
+          EOF
+          cat << 'EOF' > .smoke/py-service/requirements-dev.txt
+          pytest==8.3.5
+          ruff==0.11.2
+          coverage==7.8.0
+          EOF
+          cat << 'EOF' > .smoke/py-service/app.py
+          def multiply(a: int, b: int) -> int:
+              return a * b
+          EOF
+          cat << 'EOF' > .smoke/py-service/test_app.py
+          from app import multiply
+
+
+          def test_multiply() -> None:
+              assert multiply(3, 4) == 12
+          EOF
+
+      - name: Run python-verify component
+        id: py-verify
+        uses: ./.github/actions/python-verify
+        with:
+          python-version: "3.12"
+          working-directory: .smoke/py-service
+          requirements-file: requirements.txt
+          dev-requirements-file: requirements-dev.txt
+          coverage-enabled: "true"
+
+      - name: Verify python-verify output
+        shell: bash
+        env:
+          COVERAGE_FILE: ${{ steps.py-verify.outputs.coverage-file }}
+        run: |
+          set -euo pipefail
+          test -f "$COVERAGE_FILE"
+
+  smoke-test-trivy-deps:
+    name: Smoke Test trivy-dependency-scan
+    needs: static-validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create minimal dependency fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .smoke/deps
+          cat << 'EOF' > .smoke/deps/requirements.txt
+          pytest==8.3.5
+          EOF
+
+      - name: Run trivy-dependency-scan component
+        id: trivy-deps
+        uses: ./.github/actions/trivy-dependency-scan
+        with:
+          scan-directory: .smoke/deps
+          report-format: sarif
+          report-path: .smoke/reports/trivy-deps.sarif
+          exit-code: "1"
+
+      - name: Verify SARIF report exists
+        shell: bash
+        env:
+          REPORT_PATH: ${{ steps.trivy-deps.outputs.report-path }}
+        run: |
+          set -euo pipefail
+          test -s "$REPORT_PATH"
+
+  smoke-test-docker-build:
+    name: Smoke Test docker-buildx-push (No Push)
+    needs: static-validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create minimal Dockerfile fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .smoke/docker-service
+          cat << 'EOF' > .smoke/docker-service/Dockerfile
+          FROM alpine:3.21
+          RUN echo "ci-components-smoke-test" > /smoke.txt
+          EOF
+
+      - name: Run docker-buildx-push without pushing
+        id: docker
+        uses: ./.github/actions/docker-buildx-push
+        with:
+          image-name: registry.example.com/smoke/service
+          context: .smoke/docker-service
+          dockerfile: .smoke/docker-service/Dockerfile
+          cache-scope: ci-components-smoke-service
+          tags: |
+            type=sha,prefix=sha-,format=short
+          push: "false"
+          load: "true"
+          sbom: "false"
+          provenance: "false"
+
+      - name: Verify image metadata output
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ steps.docker.outputs.image-name }}
+          IMAGE_TAGS: ${{ steps.docker.outputs.image-tags }}
+        run: |
+          set -euo pipefail
+          test -n "$IMAGE_NAME"
+          test -n "$IMAGE_TAGS"

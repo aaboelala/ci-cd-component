@@ -1,0 +1,139 @@
+name: "Trivy Dependency Scan"
+description: "Scan application dependencies and lockfiles for known library vulnerabilities using Trivy filesystem scanning."
+
+inputs:
+  scan-directory:
+    description: "Directory containing application dependency manifests and lockfiles."
+    required: false
+    default: "."
+  severity:
+    description: "Comma-separated vulnerability severities to report and enforce (e.g., 'HIGH,CRITICAL')."
+    required: false
+    default: "HIGH,CRITICAL"
+  exit-code:
+    description: "Exit code to return when vulnerabilities matching the severity threshold are found ('0' or '1')."
+    required: false
+    default: "1"
+  ignore-unfixed:
+    description: "Ignore vulnerabilities without an available fix ('true' or 'false')."
+    required: false
+    default: "false"
+  trivy-version:
+    description: "Trivy CLI version to install and run."
+    required: false
+    default: "v0.70.0"
+  trivy-config:
+    description: "Optional path to a trivy.yaml configuration file."
+    required: false
+    default: ""
+  trivyignores:
+    description: "Optional comma-separated paths to .trivyignore files or a single .trivyignore.yaml file."
+    required: false
+    default: ""
+  report-format:
+    description: "Output report format ('sarif', 'json', or 'table')."
+    required: false
+    default: "sarif"
+  report-path:
+    description: "File path where the scan report will be written."
+    required: false
+    default: "trivy-dependency-results.sarif"
+  cache-enabled:
+    description: "Enable Trivy vulnerability database caching ('true' or 'false')."
+    required: false
+    default: "true"
+
+outputs:
+  report-path:
+    description: "Path to the generated Trivy dependency vulnerability report."
+    value: ${{ steps.prepare.outputs.report-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Validate inputs and prepare report directory
+      id: prepare
+      shell: bash
+      env:
+        SCAN_DIR: ${{ inputs.scan-directory }}
+        SEVERITY: ${{ inputs.severity }}
+        EXIT_CODE: ${{ inputs.exit-code }}
+        IGNORE_UNFIXED: ${{ inputs.ignore-unfixed }}
+        TRIVY_CONFIG: ${{ inputs.trivy-config }}
+        TRIVY_IGNORES: ${{ inputs.trivyignores }}
+        REPORT_FORMAT: ${{ inputs.report-format }}
+        REPORT_PATH: ${{ inputs.report-path }}
+        CACHE_ENABLED: ${{ inputs.cache-enabled }}
+      run: |
+        set -euo pipefail
+
+        if [[ ! -d "$SCAN_DIR" ]]; then
+          echo "::error::Scan directory '$SCAN_DIR' does not exist."
+          exit 1
+        fi
+
+        if [[ -z "$SEVERITY" ]]; then
+          echo "::error::Input 'severity' must not be empty."
+          exit 1
+        fi
+
+        if [[ ! "$EXIT_CODE" =~ ^[0-9]+$ ]]; then
+          echo "::error::Input 'exit-code' must be a non-negative integer, got '$EXIT_CODE'."
+          exit 1
+        fi
+
+        for bool_name in IGNORE_UNFIXED CACHE_ENABLED; do
+          val="${!bool_name}"
+          if [[ "$val" != "true" && "$val" != "false" ]]; then
+            echo "::error::Input '$bool_name' must be 'true' or 'false', got '$val'."
+            exit 1
+          fi
+        done
+
+        if [[ -n "$TRIVY_CONFIG" && ! -f "$TRIVY_CONFIG" ]]; then
+          echo "::error::Trivy config file '$TRIVY_CONFIG' does not exist."
+          exit 1
+        fi
+
+        if [[ -n "$TRIVY_IGNORES" ]]; then
+          IFS=',' read -r -a ignore_files <<< "$TRIVY_IGNORES"
+          for ignore_file in "${ignore_files[@]}"; do
+            ignore_file="${ignore_file#"${ignore_file%%[![:space:]]*}"}"
+            ignore_file="${ignore_file%"${ignore_file##*[![:space:]]}"}"
+            if [[ ! -f "$ignore_file" ]]; then
+              echo "::error::Trivy ignore file '$ignore_file' does not exist."
+              exit 1
+            fi
+          done
+        fi
+
+        if [[ "$REPORT_FORMAT" != "sarif" && "$REPORT_FORMAT" != "json" && "$REPORT_FORMAT" != "table" ]]; then
+          echo "::error::Input 'report-format' must be 'sarif', 'json', or 'table', got '$REPORT_FORMAT'."
+          exit 1
+        fi
+
+        if [[ -z "$REPORT_PATH" ]]; then
+          echo "::error::Input 'report-path' must not be empty."
+          exit 1
+        fi
+
+        mkdir -p "$(dirname "$REPORT_PATH")"
+        echo "report-path=${REPORT_PATH}" >> "$GITHUB_OUTPUT"
+
+    - name: Run Trivy filesystem dependency scan
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        scan-type: "fs"
+        scan-ref: ${{ inputs.scan-directory }}
+        scanners: "vuln"
+        vuln-type: "library"
+        severity: ${{ inputs.severity }}
+        exit-code: ${{ inputs.exit-code }}
+        ignore-unfixed: ${{ inputs.ignore-unfixed }}
+        version: ${{ inputs.trivy-version }}
+        trivy-config: ${{ inputs.trivy-config }}
+        trivyignores: ${{ inputs.trivyignores }}
+        format: ${{ inputs.report-format }}
+        output: ${{ steps.prepare.outputs.report-path }}
+        limit-severities-for-sarif: "true"
+        cache: ${{ inputs.cache-enabled }}

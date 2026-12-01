@@ -1,0 +1,98 @@
+name: "SonarQube Scan"
+description: "Run static code analysis with SonarQube Server or SonarQube Cloud and enforce the Quality Gate."
+
+inputs:
+  sonar-token:
+    description: "SonarQube Server or SonarQube Cloud authentication token (pass via secrets)."
+    required: true
+  sonar-host-url:
+    description: "SonarQube Server URL (e.g., 'https://sonarqube.example.com') or 'https://sonarcloud.io'."
+    required: false
+    default: "https://sonarcloud.io"
+  project-base-dir:
+    description: "Project base directory relative to the repository root (sets sonar.projectBaseDir)."
+    required: false
+    default: "."
+  sonar-args:
+    description: "Additional SonarScanner CLI arguments (do not embed tokens or secrets here)."
+    required: false
+    default: ""
+  quality-gate-wait:
+    description: "Wait for Quality Gate analysis result and fail if it does not pass ('true' or 'false')."
+    required: false
+    default: "true"
+  quality-gate-timeout:
+    description: "Maximum time in seconds to wait for the Quality Gate result."
+    required: false
+    default: "300"
+  scanner-version:
+    description: "SonarScanner CLI version to use."
+    required: false
+    default: "8.5.0.16571"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Validate SonarQube inputs
+      id: validate
+      shell: bash
+      env:
+        SONAR_TOKEN_INPUT: ${{ inputs.sonar-token }}
+        SONAR_HOST_URL_INPUT: ${{ inputs.sonar-host-url }}
+        PROJECT_BASE_DIR: ${{ inputs.project-base-dir }}
+        SONAR_ARGS: ${{ inputs.sonar-args }}
+        QUALITY_GATE_WAIT: ${{ inputs.quality-gate-wait }}
+        QUALITY_GATE_TIMEOUT: ${{ inputs.quality-gate-timeout }}
+      run: |
+        set -euo pipefail
+
+        if [[ -z "$SONAR_TOKEN_INPUT" ]]; then
+          echo "::error::Input 'sonar-token' is required and must not be empty."
+          exit 1
+        fi
+
+        if [[ ! "$SONAR_HOST_URL_INPUT" =~ ^https?:// ]]; then
+          echo "::error::Input 'sonar-host-url' must start with http:// or https://, got '$SONAR_HOST_URL_INPUT'."
+          exit 1
+        fi
+
+        if [[ ! -d "$PROJECT_BASE_DIR" ]]; then
+          echo "::error::Project base directory '$PROJECT_BASE_DIR' does not exist."
+          exit 1
+        fi
+
+        if [[ "$QUALITY_GATE_WAIT" != "true" && "$QUALITY_GATE_WAIT" != "false" ]]; then
+          echo "::error::Input 'quality-gate-wait' must be 'true' or 'false', got '$QUALITY_GATE_WAIT'."
+          exit 1
+        fi
+
+        if [[ ! "$QUALITY_GATE_TIMEOUT" =~ ^[0-9]+$ || "$QUALITY_GATE_TIMEOUT" -le 0 ]]; then
+          echo "::error::Input 'quality-gate-timeout' must be a positive integer (seconds), got '$QUALITY_GATE_TIMEOUT'."
+          exit 1
+        fi
+
+        if [[ "$SONAR_ARGS" =~ sonar\.(token|login)= ]]; then
+          echo "::error::Do not embed sonar.token or sonar.login in 'sonar-args'. Use the 'sonar-token' input instead."
+          exit 1
+        fi
+
+        effective_args="$SONAR_ARGS"
+        if [[ "$QUALITY_GATE_WAIT" == "true" ]]; then
+          effective_args="${effective_args} -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=${QUALITY_GATE_TIMEOUT}"
+        else
+          effective_args="${effective_args} -Dsonar.qualitygate.wait=false"
+        fi
+
+        # Trim leading whitespace
+        effective_args="${effective_args#"${effective_args%%[![:space:]]*}"}"
+        echo "effective-args=${effective_args}" >> "$GITHUB_OUTPUT"
+
+    - name: Run SonarQube Scan
+      uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+      env:
+        SONAR_TOKEN: ${{ inputs.sonar-token }}
+        SONAR_HOST_URL: ${{ inputs.sonar-host-url }}
+      with:
+        projectBaseDir: ${{ inputs.project-base-dir }}
+        args: ${{ steps.validate.outputs.effective-args }}
+        scannerVersion: ${{ inputs.scanner-version }}

@@ -1,0 +1,253 @@
+name: "Python Verify"
+description: "Install dependencies, lint and format-check with Ruff, and run tests with optional coverage for Python projects."
+
+inputs:
+  python-version:
+    description: "Python version to install and use (e.g., '3.12', '3.13')."
+    required: false
+    default: "3.12"
+  working-directory:
+    description: "Directory containing the Python project (relative to the repository root)."
+    required: false
+    default: "."
+  install-command:
+    description: "Custom dependency installation command executed inside working-directory (e.g., 'pip install -e .[dev]')."
+    required: false
+    default: ""
+  requirements-file:
+    description: "Optional requirements file relative to working-directory (e.g., 'requirements.txt')."
+    required: false
+    default: ""
+  dev-requirements-file:
+    description: "Optional development/test requirements file relative to working-directory (e.g., 'requirements-dev.txt')."
+    required: false
+    default: ""
+  cache-type:
+    description: "Package manager cache for actions/setup-python ('pip', 'poetry', 'pipenv', or '' to auto-detect/disable)."
+    required: false
+    default: ""
+  cache-dependency-path:
+    description: "Optional path(s) to dependency files for caching (defaults to requirements files when provided)."
+    required: false
+    default: ""
+  run-lint:
+    description: "Run Ruff lint check ('true' or 'false')."
+    required: false
+    default: "true"
+  run-format-check:
+    description: "Run Ruff format check without modifying files ('true' or 'false')."
+    required: false
+    default: "true"
+  run-tests:
+    description: "Run the test suite ('true' or 'false')."
+    required: false
+    default: "true"
+  test-command:
+    description: "Test command to execute inside working-directory (e.g., 'pytest', 'python -m unittest')."
+    required: false
+    default: "pytest"
+  coverage-enabled:
+    description: "Generate a Cobertura XML coverage report when running tests ('true' or 'false')."
+    required: false
+    default: "true"
+  coverage-file:
+    description: "Coverage XML filename relative to working-directory."
+    required: false
+    default: "coverage.xml"
+
+outputs:
+  coverage-file:
+    description: "Path to the generated coverage XML report relative to the workspace root (empty if disabled)."
+    value: ${{ steps.test.outputs.coverage-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Validate inputs and dependency files
+      id: validate
+      shell: bash
+      env:
+        WORKING_DIR: ${{ inputs.working-directory }}
+        INSTALL_COMMAND: ${{ inputs.install-command }}
+        REQ_FILE: ${{ inputs.requirements-file }}
+        DEV_REQ_FILE: ${{ inputs.dev-requirements-file }}
+        CACHE_TYPE: ${{ inputs.cache-type }}
+        CACHE_DEP_PATH: ${{ inputs.cache-dependency-path }}
+        RUN_LINT: ${{ inputs.run-lint }}
+        RUN_FORMAT_CHECK: ${{ inputs.run-format-check }}
+        RUN_TESTS: ${{ inputs.run-tests }}
+        TEST_COMMAND: ${{ inputs.test-command }}
+        COVERAGE_ENABLED: ${{ inputs.coverage-enabled }}
+        COVERAGE_FILE: ${{ inputs.coverage-file }}
+      run: |
+        set -euo pipefail
+
+        if [[ ! -d "$WORKING_DIR" ]]; then
+          echo "::error::Working directory '$WORKING_DIR' does not exist."
+          exit 1
+        fi
+
+        for bool_name in RUN_LINT RUN_FORMAT_CHECK RUN_TESTS COVERAGE_ENABLED; do
+          val="${!bool_name}"
+          if [[ "$val" != "true" && "$val" != "false" ]]; then
+            echo "::error::Input '$bool_name' must be 'true' or 'false', got '$val'."
+            exit 1
+          fi
+        done
+
+        if [[ -n "$CACHE_TYPE" && "$CACHE_TYPE" != "pip" && "$CACHE_TYPE" != "poetry" && "$CACHE_TYPE" != "pipenv" ]]; then
+          echo "::error::Input 'cache-type' must be 'pip', 'poetry', 'pipenv', or empty, got '$CACHE_TYPE'."
+          exit 1
+        fi
+
+        cache_paths=()
+        if [[ -n "$REQ_FILE" ]]; then
+          if [[ ! -f "${WORKING_DIR}/${REQ_FILE}" ]]; then
+            echo "::error::Requirements file '${WORKING_DIR}/${REQ_FILE}' does not exist."
+            exit 1
+          fi
+          cache_paths+=("${WORKING_DIR}/${REQ_FILE}")
+        fi
+
+        if [[ -n "$DEV_REQ_FILE" ]]; then
+          if [[ ! -f "${WORKING_DIR}/${DEV_REQ_FILE}" ]]; then
+            echo "::error::Dev requirements file '${WORKING_DIR}/${DEV_REQ_FILE}' does not exist."
+            exit 1
+          fi
+          cache_paths+=("${WORKING_DIR}/${DEV_REQ_FILE}")
+        fi
+
+        if [[ "$RUN_TESTS" == "true" && -z "$TEST_COMMAND" ]]; then
+          echo "::error::Input 'test-command' must not be empty when run-tests is 'true'."
+          exit 1
+        fi
+
+        if [[ "$COVERAGE_ENABLED" == "true" && -z "$COVERAGE_FILE" ]]; then
+          echo "::error::Input 'coverage-file' must not be empty when coverage-enabled is 'true'."
+          exit 1
+        fi
+
+        effective_cache_type="$CACHE_TYPE"
+        if [[ -z "$effective_cache_type" && ( -n "$CACHE_DEP_PATH" || ${#cache_paths[@]} -gt 0 ) ]]; then
+          effective_cache_type="pip"
+        fi
+        echo "cache-type=${effective_cache_type}" >> "$GITHUB_OUTPUT"
+
+        if [[ -n "$CACHE_DEP_PATH" ]]; then
+          {
+            echo "cache-dependency-path<<EOF"
+            printf '%s\n' "$CACHE_DEP_PATH"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+        elif [[ ${#cache_paths[@]} -gt 0 ]]; then
+          {
+            echo "cache-dependency-path<<EOF"
+            printf '%s\n' "${cache_paths[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+        else
+          echo "cache-dependency-path=" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: ${{ steps.validate.outputs.cache-type }}
+        cache-dependency-path: ${{ steps.validate.outputs.cache-dependency-path }}
+
+    - name: Install Python dependencies
+      shell: bash
+      env:
+        WORKING_DIR: ${{ inputs.working-directory }}
+        INSTALL_COMMAND: ${{ inputs.install-command }}
+        REQ_FILE: ${{ inputs.requirements-file }}
+        DEV_REQ_FILE: ${{ inputs.dev-requirements-file }}
+      run: |
+        set -euo pipefail
+        cd "$WORKING_DIR"
+
+        if [[ -n "$REQ_FILE" ]]; then
+          python -m pip install -r "$REQ_FILE"
+        fi
+
+        if [[ -n "$DEV_REQ_FILE" ]]; then
+          python -m pip install -r "$DEV_REQ_FILE"
+        fi
+
+        if [[ -n "$INSTALL_COMMAND" ]]; then
+          bash -euo pipefail -c "$INSTALL_COMMAND"
+        fi
+
+    - name: Run Ruff lint check
+      if: ${{ inputs.run-lint == 'true' }}
+      shell: bash
+      env:
+        WORKING_DIR: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        cd "$WORKING_DIR"
+        if ! command -v ruff >/dev/null 2>&1; then
+          echo "::error::'ruff' is not installed. Include a pinned 'ruff' version in your project dependencies."
+          exit 1
+        fi
+        ruff check .
+
+    - name: Run Ruff format check
+      if: ${{ inputs.run-format-check == 'true' }}
+      shell: bash
+      env:
+        WORKING_DIR: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        cd "$WORKING_DIR"
+        if ! command -v ruff >/dev/null 2>&1; then
+          echo "::error::'ruff' is not installed. Include a pinned 'ruff' version in your project dependencies."
+          exit 1
+        fi
+        ruff format --check .
+
+    - name: Run tests
+      id: test
+      shell: bash
+      env:
+        WORKING_DIR: ${{ inputs.working-directory }}
+        RUN_TESTS: ${{ inputs.run-tests }}
+        TEST_COMMAND: ${{ inputs.test-command }}
+        COVERAGE_ENABLED: ${{ inputs.coverage-enabled }}
+        COVERAGE_FILE: ${{ inputs.coverage-file }}
+      run: |
+        set -euo pipefail
+        if [[ "$RUN_TESTS" != "true" ]]; then
+          echo "coverage-file=" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        cd "$WORKING_DIR"
+        read -r -a test_cmd <<< "$TEST_COMMAND"
+
+        if [[ "$COVERAGE_ENABLED" == "true" ]]; then
+          if ! python -m coverage --version >/dev/null 2>&1; then
+            echo "::error::'coverage' is not installed. Include a pinned 'coverage' (or 'pytest-cov') in your project dependencies."
+            exit 1
+          fi
+
+          mkdir -p "$(dirname "$COVERAGE_FILE")"
+          if [[ "${test_cmd[0]}" == "python" || "${test_cmd[0]}" == "python3" ]]; then
+            python -m coverage run "${test_cmd[@]:1}"
+          else
+            python -m coverage run -m "${test_cmd[@]}"
+          fi
+          python -m coverage report
+          python -m coverage xml -o "$COVERAGE_FILE"
+
+          clean_dir="${WORKING_DIR#./}"
+          if [[ "$clean_dir" == "." || -z "$clean_dir" ]]; then
+            echo "coverage-file=${COVERAGE_FILE}" >> "$GITHUB_OUTPUT"
+          else
+            echo "coverage-file=${clean_dir%/}/${COVERAGE_FILE}" >> "$GITHUB_OUTPUT"
+          fi
+        else
+          "${test_cmd[@]}"
+          echo "coverage-file=" >> "$GITHUB_OUTPUT"
+        fi
