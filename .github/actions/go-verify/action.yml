@@ -31,7 +31,7 @@ inputs:
     required: false
     default: "false"
   test-arguments:
-    description: "Additional space-separated arguments passed to go test (e.g., '-v -short')."
+    description: "Additional space-separated arguments passed to go test (e.g., '-v -short'). Does not preserve arbitrary shell quoting."
     required: false
     default: ""
   run-linter:
@@ -39,9 +39,9 @@ inputs:
     required: false
     default: "false"
   linter-version:
-    description: "golangci-lint version to use when run-linter is 'true' (e.g., 'v2.1.6' or 'latest')."
+    description: "golangci-lint version to use when run-linter is 'true' (e.g., 'v2.15.0')."
     required: false
-    default: "latest"
+    default: "v2.15.0"
   coverage-enabled:
     description: "Generate a Go coverage profile during go test ('true' or 'false')."
     required: false
@@ -50,6 +50,10 @@ inputs:
     description: "Coverage profile filename relative to working-directory."
     required: false
     default: "coverage.out"
+  coverage-packages:
+    description: "Optional comma-separated package patterns for -coverpkg (e.g., './...')."
+    required: false
+    default: ""
 
 outputs:
   coverage-file:
@@ -71,17 +75,29 @@ runs:
         RUN_TESTS: ${{ inputs.run-tests }}
         RACE_ENABLED: ${{ inputs.race-enabled }}
         RUN_LINTER: ${{ inputs.run-linter }}
+        LINTER_VERSION: ${{ inputs.linter-version }}
         COVERAGE_ENABLED: ${{ inputs.coverage-enabled }}
         COVERAGE_FILE: ${{ inputs.coverage-file }}
       run: |
         set -euo pipefail
+
+        if [[ -z "$WORKING_DIR" ]]; then
+          echo "::error::Input 'working-directory' must not be empty."
+          exit 1
+        fi
 
         if [[ ! -d "$WORKING_DIR" ]]; then
           echo "::error::Working directory '$WORKING_DIR' does not exist."
           exit 1
         fi
 
-        if [[ ! -f "$WORKING_DIR/go.mod" ]]; then
+        rel_working_dir="$(realpath -m --relative-to=. "$WORKING_DIR")"
+        if [[ "$rel_working_dir" == ".." || "$rel_working_dir" == ../* ]]; then
+          echo "::error::Working directory '$WORKING_DIR' must be inside the workspace."
+          exit 1
+        fi
+
+        if [[ ! -f "${rel_working_dir}/go.mod" ]]; then
           echo "::error::No go.mod found in working directory '$WORKING_DIR'."
           exit 1
         fi
@@ -94,8 +110,8 @@ runs:
           fi
         done
 
-        if [[ "$RUN_TESTS" == "true" && "$COVERAGE_ENABLED" == "true" && -z "$COVERAGE_FILE" ]]; then
-          echo "::error::Input 'coverage-file' must not be empty when coverage-enabled is 'true'."
+        if [[ "$RUN_LINTER" == "true" && -z "$LINTER_VERSION" ]]; then
+          echo "::error::Input 'linter-version' must not be empty when run-linter is 'true'."
           exit 1
         fi
 
@@ -104,24 +120,60 @@ runs:
           exit 1
         fi
 
-        if [[ -n "$GO_VERSION_FILE" && ! -f "$GO_VERSION_FILE" ]]; then
-          echo "::error::Go version file '$GO_VERSION_FILE' does not exist."
-          exit 1
+        resolved_version_file=""
+        if [[ -n "$GO_VERSION_FILE" ]]; then
+          if [[ -f "$GO_VERSION_FILE" ]]; then
+            resolved_version_file="$GO_VERSION_FILE"
+          elif [[ -f "${rel_working_dir}/${GO_VERSION_FILE}" ]]; then
+            resolved_version_file="${rel_working_dir}/${GO_VERSION_FILE}"
+          else
+            echo "::error::Go version file '$GO_VERSION_FILE' does not exist."
+            exit 1
+          fi
+          resolved_version_file="$(realpath -m --relative-to=. "$resolved_version_file")"
+          if [[ "$resolved_version_file" == ".." || "$resolved_version_file" == ../* ]]; then
+            echo "::error::Go version file '$GO_VERSION_FILE' must be inside the workspace."
+            exit 1
+          fi
+        elif [[ -z "$GO_VERSION" ]]; then
+          if [[ "$rel_working_dir" == "." ]]; then
+            resolved_version_file="go.mod"
+          else
+            resolved_version_file="${rel_working_dir}/go.mod"
+          fi
         fi
 
-        resolved_version_file="$GO_VERSION_FILE"
-        if [[ -z "$GO_VERSION" && -z "$resolved_version_file" ]]; then
-          resolved_version_file="${WORKING_DIR}/go.mod"
+        coverage_file_workspace=""
+        if [[ "$RUN_TESTS" == "true" && "$COVERAGE_ENABLED" == "true" ]]; then
+          if [[ -z "$COVERAGE_FILE" ]]; then
+            echo "::error::Input 'coverage-file' must not be empty when coverage-enabled is 'true'."
+            exit 1
+          fi
+          if [[ "$COVERAGE_FILE" == /* ]]; then
+            echo "::error::Input 'coverage-file' must be a relative path within working-directory, got '$COVERAGE_FILE'."
+            exit 1
+          fi
+          if [[ "$COVERAGE_FILE" == ".." || "$COVERAGE_FILE" == ../* || "$COVERAGE_FILE" == */.. || "$COVERAGE_FILE" == */../* ]]; then
+            echo "::error::Input 'coverage-file' must not contain parent-directory traversal ('..'), got '$COVERAGE_FILE'."
+            exit 1
+          fi
+          coverage_file_workspace="$(realpath -m --relative-to=. "${rel_working_dir}/${COVERAGE_FILE}")"
+          if [[ "$coverage_file_workspace" == ".." || "$coverage_file_workspace" == ../* ]]; then
+            echo "::error::Resolved coverage file '$coverage_file_workspace' must be inside the workspace."
+            exit 1
+          fi
+        fi
+
+        if [[ -f "${rel_working_dir}/go.sum" ]]; then
+          cache_dep_path="$(realpath -m --relative-to=. "${rel_working_dir}/go.sum")"
+        else
+          cache_dep_path="$(realpath -m --relative-to=. "${rel_working_dir}/go.mod")"
         fi
 
         echo "go-version=${GO_VERSION}" >> "$GITHUB_OUTPUT"
         echo "go-version-file=${resolved_version_file}" >> "$GITHUB_OUTPUT"
-
-        if [[ -f "$WORKING_DIR/go.sum" ]]; then
-          echo "cache-dependency-path=${WORKING_DIR}/go.sum" >> "$GITHUB_OUTPUT"
-        else
-          echo "cache-dependency-path=${WORKING_DIR}/go.mod" >> "$GITHUB_OUTPUT"
-        fi
+        echo "cache-dependency-path=${cache_dep_path}" >> "$GITHUB_OUTPUT"
+        echo "coverage-file-workspace=${coverage_file_workspace}" >> "$GITHUB_OUTPUT"
 
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -131,15 +183,6 @@ runs:
         cache: true
         cache-dependency-path: ${{ steps.validate.outputs.cache-dependency-path }}
 
-    - name: Download Go modules
-      shell: bash
-      env:
-        WORKING_DIR: ${{ inputs.working-directory }}
-      run: |
-        set -euo pipefail
-        cd "$WORKING_DIR"
-        go mod download
-
     - name: Check Go formatting
       if: ${{ inputs.run-format-check == 'true' }}
       shell: bash
@@ -148,7 +191,7 @@ runs:
       run: |
         set -euo pipefail
         cd "$WORKING_DIR"
-        unformatted="$(gofmt -l .)"
+        unformatted="$(find . \( -path './vendor' -o -path './.git' \) -prune -o -name '*.go' -type f -print0 | xargs -0 -r gofmt -l)"
         if [[ -n "$unformatted" ]]; then
           echo "::error::The following Go files are not formatted with gofmt:"
           echo "$unformatted"
@@ -175,6 +218,8 @@ runs:
         TEST_ARGUMENTS: ${{ inputs.test-arguments }}
         COVERAGE_ENABLED: ${{ inputs.coverage-enabled }}
         COVERAGE_FILE: ${{ inputs.coverage-file }}
+        COVERAGE_PACKAGES: ${{ inputs.coverage-packages }}
+        COVERAGE_FILE_WORKSPACE: ${{ steps.validate.outputs.coverage-file-workspace }}
       run: |
         set -euo pipefail
         if [[ "$RUN_TESTS" != "true" ]]; then
@@ -191,7 +236,10 @@ runs:
 
         if [[ "$COVERAGE_ENABLED" == "true" ]]; then
           mkdir -p "$(dirname "$COVERAGE_FILE")"
-          cmd+=(-covermode=atomic "-coverprofile=${COVERAGE_FILE}")
+          cmd+=("-coverprofile=${COVERAGE_FILE}")
+          if [[ -n "$COVERAGE_PACKAGES" ]]; then
+            cmd+=("-coverpkg=${COVERAGE_PACKAGES}")
+          fi
         fi
 
         if [[ -n "$TEST_ARGUMENTS" ]]; then
@@ -205,12 +253,7 @@ runs:
 
         if [[ "$COVERAGE_ENABLED" == "true" ]]; then
           go tool cover -func="$COVERAGE_FILE"
-          clean_dir="${WORKING_DIR#./}"
-          if [[ "$clean_dir" == "." || -z "$clean_dir" ]]; then
-            echo "coverage-file=${COVERAGE_FILE}" >> "$GITHUB_OUTPUT"
-          else
-            echo "coverage-file=${clean_dir%/}/${COVERAGE_FILE}" >> "$GITHUB_OUTPUT"
-          fi
+          echo "coverage-file=${COVERAGE_FILE_WORKSPACE}" >> "$GITHUB_OUTPUT"
         else
           echo "coverage-file=" >> "$GITHUB_OUTPUT"
         fi

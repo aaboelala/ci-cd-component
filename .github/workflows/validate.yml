@@ -117,6 +117,8 @@ jobs:
           working-directory: .smoke/go-service
           race-enabled: "true"
           coverage-enabled: "true"
+          coverage-file: reports/coverage.out
+          coverage-packages: "./..."
 
       - name: Verify go-verify output
         shell: bash
@@ -124,7 +126,8 @@ jobs:
           COVERAGE_FILE: ${{ steps.go-verify.outputs.coverage-file }}
         run: |
           set -euo pipefail
-          test -f "$COVERAGE_FILE"
+          test "$COVERAGE_FILE" = ".smoke/go-service/reports/coverage.out"
+          test -s "$COVERAGE_FILE"
 
   smoke-test-python:
     name: Smoke Test python-verify
